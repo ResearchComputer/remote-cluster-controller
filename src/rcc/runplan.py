@@ -48,11 +48,15 @@ class RunOptions:
     docker_shm_size: str | None = None
     docker_network: str | None = None
     gpus: str | None = None
+    gpu_vendor: str = "auto"
     gpu_lock: str | None = None
     wait_idle_gpus: bool = False
     idle_checks: int = gpu.DEFAULT_IDLE_CHECKS
     idle_interval: float = gpu.DEFAULT_IDLE_INTERVAL
     idle_memory_mib: int = gpu.DEFAULT_IDLE_MEMORY_MIB
+    idle_max_load: float | None = None
+    idle_max_load_per_cpu: float | None = None
+    pause_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +171,9 @@ def _plan_gpus(
     """The GPU-managed path: rcc's remote helper claims the GPUs, then runs the command."""
     if options.docker_gpus is not None:
         raise UsageError("--gpus and --docker-gpus are mutually exclusive")
+    if options.gpu_vendor not in gpu.VALID_VENDORS:
+        choices = ", ".join(gpu.VALID_VENDORS)
+        raise UsageError(f"--gpu-vendor must be one of {choices}, got {options.gpu_vendor!r}")
     try:
         indices = gpu.parse_indices(options.gpus)
         lock = (
@@ -179,9 +186,18 @@ def _plan_gpus(
         raise UsageError(str(exc)) from exc
     if options.wait_idle_gpus and not math.isfinite(options.idle_interval):
         raise UsageError("--idle-interval must be finite")
-    denied = sorted(set(indices).intersection(profile.deny_gpus))
-    if denied:
-        raise UsageError(f"profile denies GPU indices: {', '.join(map(str, denied))}")
+    if options.idle_max_load is not None and (
+        not math.isfinite(options.idle_max_load) or options.idle_max_load < 0
+    ):
+        raise UsageError("--idle-max-load must be a finite non-negative number")
+    if options.idle_max_load_per_cpu is not None and (
+        not math.isfinite(options.idle_max_load_per_cpu) or options.idle_max_load_per_cpu < 0
+    ):
+        raise UsageError("--idle-max-load-per-cpu must be a finite non-negative number")
+    if indices != "all":
+        denied = sorted(set(indices).intersection(profile.deny_gpus))
+        if denied:
+            raise UsageError(f"profile denies GPU indices: {', '.join(map(str, denied))}")
     if docker_target is not None:
         if docker_target.container:
             raise UsageError("--gpus requires a Docker image when using Docker")
@@ -202,6 +218,11 @@ def _plan_gpus(
         idle_checks=options.idle_checks if options.wait_idle_gpus else 0,
         idle_interval=options.idle_interval,
         idle_memory_mib=options.idle_memory_mib,
+        deny_gpus=profile.deny_gpus,
+        gpu_vendor=options.gpu_vendor,
+        idle_max_load=options.idle_max_load,
+        idle_max_load_per_cpu=options.idle_max_load_per_cpu,
+        pause_file=options.pause_file,
     )
     return remote_argv, None, None
 

@@ -207,3 +207,147 @@ def test_cli_rejects_denied_gpu_indices(rcc_project, monkeypatch):
     result = runner.invoke(app, ["run", "--detach", "--gpus", "0,2", "--", "true"])
     assert result.exit_code != 0
     assert "profile denies GPU indices: 2" in result.output
+
+
+def test_amd_smi_inventory_and_run_sets_rocm_env(tmp_path, monkeypatch):
+    import sys
+
+    amd_smi = tmp_path / "amd-smi"
+    amd_smi.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "sub = sys.argv[1]\n"
+        "if sub == 'list':\n"
+        "    print(json.dumps([{'gpu': 0, 'uuid': 'AMD-0'}, {'gpu': 1, 'bdf': '0000:c1:00.0'}]))\n"
+        "elif sub == 'metric':\n"
+        "    print(json.dumps([\n"
+        "        {'gpu': 0, 'mem_usage': {'used_vram': {'value': 32, 'unit': 'MB'}}},\n"
+        "        {'gpu': 1, 'mem_usage': {'used_vram': {'value': 256, 'unit': 'MB'}}},\n"
+        "    ]))\n"
+        "elif sub == 'process':\n"
+        "    print(json.dumps([\n"
+        "        {'gpu': 0, 'process_list': []},\n"
+        "        {'gpu': 1, 'process_list': [{'process_info': {'pid': 555}}]},\n"
+        "    ]))\n"
+    )
+    amd_smi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+
+    def local_capture(_profile, argv, *, cwd):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5)
+
+    with patch("rcc.ssh.run_remote_capture", side_effect=local_capture):
+        rows = gpu.list_gpus(
+            Profile("host", str(tmp_path), deny_gpus=(1,)),
+            str(tmp_path / "gpu{N}.lock"),
+            vendor="amd",
+        )
+    assert [row["vendor"] for row in rows] == ["amd", "amd"]
+    assert rows[0]["memory_used_mib"] == 32 and rows[0]["compute_pids"] == []
+    assert rows[1]["memory_used_mib"] == 256 and rows[1]["compute_pids"] == [555]
+    assert rows[1]["denied"] is True
+
+    # `--gpus all` selects only non-denied AMD GPU 0 and sets ROCR/HIP_VISIBLE_DEVICES.
+    cmd = gpu.run_argv(
+        Profile("host", str(tmp_path)),
+        [
+            sys.executable,
+            "-c",
+            "import os; print(os.environ['ROCR_VISIBLE_DEVICES'], "
+            "os.environ['HIP_VISIBLE_DEVICES'])",
+        ],
+        script=None,
+        work_dir=str(tmp_path),
+        docker=None,
+        tty=False,
+        session="amd-run",
+        indices="all",
+        lock=str(tmp_path / "gpu{N}.lock"),
+        idle_checks=1,
+        idle_interval=0.01,
+        idle_memory_mib=64,
+        deny_gpus=(1,),
+        gpu_vendor="amd",
+    )
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "0 0"
+
+
+def test_rocm_smi_inventory_and_amd_docker_rewrite(tmp_path, monkeypatch):
+    import sys
+
+    from rcc import _remote_gpu
+
+    rocm_smi = tmp_path / "rocm-smi"
+    rocm_smi.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "print(json.dumps({\n"
+        "    'card0': {'VRAM Total Used Memory (B)': '0', 'KFD PIDs': []},\n"
+        "    'card1': {\n"
+        "        'VRAM Total Used Memory (B)': str(1024 * 1024 * 512),\n"
+        "        'KFD PIDs': [{'PID': '777'}],\n"
+        "    },\n"
+        "}))\n"
+    )
+    rocm_smi.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+
+    def local_capture(_profile, argv, *, cwd):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5)
+
+    with patch("rcc.ssh.run_remote_capture", side_effect=local_capture):
+        rows = gpu.list_gpus(
+            Profile("host", str(tmp_path)), str(tmp_path / "gpu{N}.lock"), vendor="amd"
+        )
+    assert rows[0]["memory_used_mib"] == 0 and rows[0]["compute_pids"] == []
+    assert rows[1]["memory_used_mib"] == 512 and rows[1]["compute_pids"] == [777]
+
+    rewritten = _remote_gpu._rewrite_docker_command(
+        ["docker", "create", "--rm", "--gpus", "@@RCC_GPU_DEVICES@@", "rocm/pytorch", "python"],
+        [{"index": 0, "vendor": "amd"}, {"index": 2, "vendor": "amd"}],
+    )
+    assert "--gpus" not in rewritten
+    assert "--device=/dev/kfd" in rewritten
+    assert "--device=/dev/dri" in rewritten
+    assert "ROCR_VISIBLE_DEVICES=0,2" in rewritten
+    assert "HIP_VISIBLE_DEVICES=0,2" in rewritten
+
+    nv_rewritten = _remote_gpu._rewrite_docker_command(
+        ["docker", "create", "--rm", "--gpus", "@@RCC_GPU_DEVICES@@", "nvidia/cuda", "python"],
+        [{"index": 0, "vendor": "nvidia"}, {"index": 1, "vendor": "nvidia"}],
+    )
+    assert nv_rewritten[nv_rewritten.index("--gpus") + 1] == '"device=0,1"'
+
+
+def test_probe_command_and_pause_file(rcc_project, tmp_path, monkeypatch):
+    monkeypatch.chdir(rcc_project)
+    pause = tmp_path / "pause"
+    pause.touch()
+
+    def local_capture(_profile, argv, *, cwd):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5)
+
+    with patch("rcc.ssh.run_remote_capture", side_effect=local_capture):
+        res = runner.invoke(app, ["probe", "--no-gpus", "--pause-file", str(pause), "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["host"] == "alpha.example.com"
+    assert data["cpu_count"] >= 1
+    assert data["pause_file_present"] is True
+    assert data["gpus"] == []
+
+
+def test_idle_max_load_blocks_in_host_idle():
+    from rcc import _remote_gpu
+
+    assert _remote_gpu._host_idle({}) is True
+    busy_load = {"load_1m": 4.0, "load_per_cpu": 0.5, "pause_file_present": False}
+    with patch("rcc._remote_gpu._load_info", return_value=busy_load):
+        assert _remote_gpu._host_idle({"idle_max_load": 2.0}) is False
+        assert _remote_gpu._host_idle({"idle_max_load_per_cpu": 0.25}) is False
+        assert _remote_gpu._host_idle({"idle_max_load": 8.0, "idle_max_load_per_cpu": 1.0}) is True
+    paused_load = {"load_1m": 0.1, "load_per_cpu": 0.01, "pause_file_present": True}
+    with patch("rcc._remote_gpu._load_info", return_value=paused_load):
+        assert _remote_gpu._host_idle({"pause_file": "/tmp/pause"}) is False

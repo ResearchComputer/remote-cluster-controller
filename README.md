@@ -1192,3 +1192,52 @@ remote scripts are imported as modules and driven against a temp directory,
 which is how slot accounting, re-adoption and GPU claims are tested without
 SSH. Parsers are pure functions with tabulated inputs. `tests/integration/`
 runs against a live `ssh localhost`, opt-in with `-m integration`.
+
+## Stateless GitHub Actions CI (`rcc ci`)
+
+`rcc ci` lets shared GPU hosts (NVIDIA or AMD/ROCm) execute GitHub Actions
+jobs with **no resident CI daemon** on the remote machines. It uses only the
+Python standard library for GitHub REST polling (zero extra dependencies),
+probes hosts on demand via `rcc probe` only when matching jobs are queued,
+and dispatches one-shot ephemeral JIT runners once the configured idle gate
+(GPU + CPU load) passes for `consecutive_checks` checks.
+
+```toml
+# rcc-ci.toml
+[controller]
+poll_interval_sec = 15.0
+runner_version = "2.323.0"
+
+[github]
+token_env = "GITHUB_TOKEN"
+repos = ["your-org/your-repo"]
+
+[targets.sgs-amd]
+rcc_profiles = ["sgs-amd-01", "sgs-amd-02", "sgs-amd-03", "sgs-amd-04"]
+# Or use SSH host aliases directly without separate rcc profiles:
+# hosts = ["sgs-amd-01", "sgs-amd-02", "sgs-amd-03", "sgs-amd-04"]
+labels = ["rocm"]
+gpu_vendor = "amd"
+gpus = "all"
+
+[targets.sgs-amd.idle]
+consecutive_checks = 3
+check_interval_sec = 60.0
+max_gpu_memory_mib = 512
+max_load_per_cpu = 0.25
+pause_file = "/tmp/rcc-ci-pause"
+```
+
+```bash
+export GITHUB_TOKEN="ghp_..."
+rcc ci validate -c rcc-ci.toml
+rcc ci probe -c rcc-ci.toml
+rcc ci check-github -c rcc-ci.toml
+rcc ci run -c rcc-ci.toml --once --dry-run
+rcc ci run -c rcc-ci.toml
+```
+
+Workflows can target either the whole pool (`runs-on: [self-hosted, sgs-amd]`)
+or a single node (`runs-on: [self-hosted, sgs-amd-03]`). The encoded JIT config
+is delivered strictly over `stdin`, never in CLI arguments or environment
+variables.

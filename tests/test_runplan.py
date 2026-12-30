@@ -182,6 +182,37 @@ def test_gpu_plan_delegates_to_the_gpu_helper():
     assert plan.docker is None and plan.script is None
 
 
+def test_gpu_plan_all_and_amd_and_load_options():
+    import json
+
+    plan = plan_run(
+        GPU_PROFILE,
+        opt(
+            gpus="all",
+            gpu_vendor="amd",
+            wait_idle_gpus=True,
+            idle_max_load=4.0,
+            idle_max_load_per_cpu=0.25,
+            pause_file="/tmp/no-ci",
+            docker=True,
+            docker_image="rocm/pytorch",
+        ),
+    )
+    opts = json.loads(plan.argv[-1])
+    assert opts["indices"] == "all"
+    assert opts["vendor"] == "amd"
+    assert opts["deny_gpus"] == [2, 3]
+    assert opts["idle_max_load"] == 4.0
+    assert opts["idle_max_load_per_cpu"] == 0.25
+    assert opts["pause_file"] == "/tmp/no-ci"
+    assert "@@RCC_GPU_DEVICES@@" in opts["command"]
+
+    with pytest.raises(UsageError, match="--gpu-vendor"):
+        plan_run(GPU_PROFILE, opt(gpus="all", gpu_vendor="intel"))
+    with pytest.raises(UsageError, match="--idle-max-load"):
+        plan_run(GPU_PROFILE, opt(gpus="all", idle_max_load=-1.0))
+
+
 def test_auto_name_and_result_json_payload(tmp_path: Path):
     assert runplan.auto_name(None, ["python", "x.py"]).startswith("python-")
     assert runplan.auto_name("  ", []).startswith("run-")

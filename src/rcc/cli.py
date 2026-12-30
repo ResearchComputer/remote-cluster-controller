@@ -9,6 +9,7 @@ from typing import ParamSpec, TypeVar
 import typer
 
 from rcc import __version__
+from rcc.commands import ci as ci_cmd
 from rcc.commands import close as close_cmd
 from rcc.commands import config_cmd
 from rcc.commands import gpus as gpus_cmd
@@ -17,6 +18,7 @@ from rcc.commands import job as job_cmd
 from rcc.commands import ledger as ledger_cmd
 from rcc.commands import logs as logs_cmd
 from rcc.commands import pilot as pilot_cmd
+from rcc.commands import probe as probe_cmd
 from rcc.commands import pull as pull_cmd
 from rcc.commands import push as push_cmd
 from rcc.commands import ps as ps_cmd
@@ -123,6 +125,7 @@ app.command(name="close")(_wrap(close_cmd.close))
 app.command(name="config")(_wrap(config_cmd.config))
 app.command(name="tunnel")(_wrap(tunnel_cmd.tunnel))
 app.command(name="gpus")(_wrap(gpus_cmd.gpus))
+app.command(name="probe")(_wrap(probe_cmd.probe))
 
 bg_app = typer.Typer(
     help="Detached (background) runs for non-SLURM hosts, backed by tmux: "
@@ -188,6 +191,18 @@ pilot_app.command(name="status")(_wrap(pilot_cmd.status))
 pilot_app.command(name="stop")(_wrap(pilot_cmd.stop))
 pilot_app.command(name="list")(_wrap(pilot_cmd.list_pilots))
 app.add_typer(pilot_app, name="pilot")
+
+ci_app = typer.Typer(
+    help="Stateless GitHub Actions CI controller: poll queued jobs, probe idle hosts "
+    "(GPU + CPU load), and dispatch ephemeral one-shot JIT runners (no remote daemon).",
+    no_args_is_help=True,
+    add_completion=False,
+)
+ci_app.command(name="validate")(_wrap(ci_cmd.validate))
+ci_app.command(name="probe")(_wrap(ci_cmd.probe))
+ci_app.command(name="check-github")(_wrap(ci_cmd.check_github))
+ci_app.command(name="run")(_wrap(ci_cmd.run))
+app.add_typer(ci_app, name="ci")
 
 # Two independent groups: same verbs under the long name and the `ts`-style alias.
 app.add_typer(_queue_group(), name="queue")
