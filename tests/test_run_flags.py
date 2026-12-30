@@ -59,6 +59,24 @@ def test_run_cwd_threads_through(fake_remote, rcc_project: Path, monkeypatch):
     assert fake_remote.last.cwd == "/srv/app/sub"
 
 
+def test_run_remote_dir_override_and_relative_cwd(rcc_project: Path, monkeypatch):
+    monkeypatch.chdir(rcc_project)
+    stack_dir = "/p/scratch/stacks/abc123456/src"
+    with patch("rcc.commands.run.ssh.run_remote", return_value=0) as run_fn:
+        res = runner.invoke(app, ["run", "--remote-dir", stack_dir, "--", "make"])
+        assert res.exit_code == 0, res.output
+        assert run_fn.call_args.args[0].remote_dir == stack_dir
+        assert run_fn.call_args.kwargs["cwd"] is None
+
+        res_rel = runner.invoke(
+            app,
+            ["run", "--remote-dir", "/p/scratch/stacks/abc123456", "--cwd", "src", "--", "make"],
+        )
+        assert res_rel.exit_code == 0, res_rel.output
+        assert run_fn.call_args.args[0].remote_dir == "/p/scratch/stacks/abc123456"
+        assert run_fn.call_args.kwargs["cwd"] == "src"
+
+
 def test_run_bad_env_value(rcc_project: Path, monkeypatch):
     monkeypatch.chdir(rcc_project)
     result = runner.invoke(app, ["run", "--env", "NOEQUALS", "--", "ls"])

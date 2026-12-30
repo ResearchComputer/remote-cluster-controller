@@ -207,9 +207,7 @@ def _plan_gpus(
         profile,
         argv,
         script=shell,
-        work_dir=bg.resolve_cwd(profile.remote_dir, options.cwd)
-        if options.detach
-        else options.cwd or profile.remote_dir,
+        work_dir=bg.resolve_cwd(profile.remote_dir, options.cwd),
         docker=docker_target,
         tty=options.tty and options.result_json is None,
         session=session,

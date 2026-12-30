@@ -52,3 +52,20 @@ def test_pull_paths_and_local_dest(rcc_project: Path, monkeypatch):
         kw = pull_fn.call_args.kwargs
         assert kw["paths"] == ["jobs/sweep"]
         assert kw["local_dest"] == Path("out/")
+
+
+def test_push_remote_dir_override_preserves_keep_remote(rcc_project: Path, monkeypatch):
+    monkeypatch.chdir(rcc_project)
+    cfg = rcc_project / ".rcc" / "config.toml"
+    cfg.write_text(cfg.read_text() + 'keep_remote = ["logs/"]\n')
+    target = "/p/scratch/stacks/abc123456/src"
+    with patch("rcc.commands.push._push") as push_fn:
+        sub_res = runner.invoke(app, ["push", "--remote-dir", target, "--delete"])
+        root_res = runner.invoke(app, ["--remote-dir", target, "push", "--delete"])
+    assert sub_res.exit_code == 0, sub_res.output
+    assert root_res.exit_code == 0, root_res.output
+    for call in push_fn.call_args_list:
+        profile = call.kwargs["profile"]
+        assert profile.remote_dir == target
+        assert profile.keep_remote == ["logs/"]
+        assert call.kwargs["delete"] is True

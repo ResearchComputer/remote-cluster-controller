@@ -351,3 +351,57 @@ def test_idle_max_load_blocks_in_host_idle():
     paused_load = {"load_1m": 0.1, "load_per_cpu": 0.01, "pause_file_present": True}
     with patch("rcc._remote_gpu._load_info", return_value=paused_load):
         assert _remote_gpu._host_idle({"pause_file": "/tmp/pause"}) is False
+
+
+def test_cli_gpus_refuses_on_slurm_profile(rcc_project: Path, monkeypatch):
+    monkeypatch.chdir(rcc_project)
+    cfg = rcc_project / ".rcc" / "config.toml"
+    cfg.write_text(cfg.read_text() + 'queue_backend = "slurm"\n')
+    with patch("rcc.gpu.list_gpus") as list_gpus:
+        result = runner.invoke(app, ["gpus"])
+    assert result.exit_code == 2
+    assert "alpha.example.com" in result.output
+    assert "--login-node" in result.output
+    list_gpus.assert_not_called()
+
+
+def test_cli_gpus_login_node_flag_on_slurm_profile(rcc_project: Path, monkeypatch):
+    monkeypatch.chdir(rcc_project)
+    cfg = rcc_project / ".rcc" / "config.toml"
+    cfg.write_text(cfg.read_text() + 'queue_backend = "slurm"\n')
+    sample = [
+        {
+            "index": 0,
+            "vendor": "nvidia",
+            "memory_used_mib": 100,
+            "locked": False,
+            "compute_pids": [42],
+            "denied": False,
+            "claim": None,
+        }
+    ]
+    with patch("rcc.gpu.list_gpus", return_value=sample) as list_gpus:
+        table_res = runner.invoke(app, ["gpus", "--login-node"])
+        json_res = runner.invoke(app, ["gpus", "--login-node", "--json"])
+    assert list_gpus.call_count == 2
+    assert table_res.exit_code == 0, table_res.output
+    assert "nvidia" in table_res.stdout
+    assert "showing login host alpha.example.com only" in table_res.stderr
+    assert json_res.exit_code == 0, json_res.output
+    assert json.loads(json_res.stdout) == sample
+    assert "showing login host alpha.example.com only" in json_res.stderr
+
+
+@pytest.mark.parametrize("backend_line", ["", 'queue_backend = "ssh"\n'])
+def test_cli_gpus_on_non_slurm_profile_works_normally(
+    rcc_project: Path, monkeypatch, backend_line: str
+):
+    monkeypatch.chdir(rcc_project)
+    cfg = rcc_project / ".rcc" / "config.toml"
+    cfg.write_text(cfg.read_text() + backend_line)
+    with patch("rcc.gpu.list_gpus", return_value=[]) as list_gpus:
+        result = runner.invoke(app, ["gpus"])
+    assert result.exit_code == 0, result.output
+    assert "No GPUs found." in result.stdout
+    assert result.stderr == ""
+    list_gpus.assert_called_once()

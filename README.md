@@ -189,6 +189,7 @@ rcc pull jobs/sweep/ ./out/          # ...reconstructed under ./out/
 rcc push --no-ignore                 # bypass rccignore for a whole-project transfer
 rcc push --include '*.bin'           # extra include globs
 rcc push --no-ignore --filter-file ctx.rules   # rsync merge rules: an allowlist
+rcc push --remote-dir /p/scratch/stacks/abc/src  # target another dir; keep_remote still applies
 ```
 
 `--filter-file` (repeatable) reads rsync filter rules in merge syntax —
@@ -263,6 +264,7 @@ rcc run -s 'a && b | c'              # shell snippet: pipelines, $vars, quotes s
 rcc run --env EPOCHS=10 --env GPU=0 -- python train.py   # remote env (repeatable)
 rcc run --env-file .env -- python serve.py               # load KEY=VAL lines
 rcc run --cwd /scratch/run -- bash job.sh                # override working dir
+rcc run --remote-dir /p/scratch/stacks/abc/src -- make   # override remote_dir per command
 rcc run -t -- htop                    # allocate a PTY
 ```
 
@@ -397,6 +399,11 @@ launchers.
 GPU coordination requires `python3` and `nvidia-smi` on the remote host.
 Managed Docker runs create an image-based container for the selected GPUs.
 The profile's `deny_gpus` list reserves indices from GPU-managed runs.
+
+On Slurm profiles (`queue_backend = "slurm"`), `rcc gpus` refuses by default
+because it only inspects the SSH login host rather than compute allocations
+(pass `--login-node` to inspect the login host anyway; a note is written to
+stderr).
 
 ## Queueing runs: queue (`q`)
 
@@ -706,6 +713,8 @@ Notes:
 - `job wait` polls `squeue` until the job leaves the queue, then classifies the
   final state via `sacct`: exits `0` on `COMPLETED`, the job's exit code on
   failure, `125` if the job was **preempted and not requeued**, `124` on timeout.
+  Transient `squeue` / `sacct` errors (such as `slurmctld` socket timeouts) are
+  retried instead of treating the job as finished.
   `--on STATE` returns early (e.g. once `RUNNING`). A job killed by a signal
   (`ExitCode` `0:SIG`) maps to the shell's `128+SIG`, never to `0`. Unlike
   `sbatch --wait`, it surfaces the job's outcome without minutes-long silence.

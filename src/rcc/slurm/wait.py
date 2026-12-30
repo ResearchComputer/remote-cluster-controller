@@ -5,6 +5,8 @@ Part of the ``rcc.slurm`` package (see its ``__init__`` for the public API).
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import time
 import dataclasses
 
@@ -13,6 +15,7 @@ from dataclasses import dataclass
 from rcc import slurm_states as states
 from rcc import ssh
 from rcc.config import Profile
+from rcc.ssh import check_ssh_connection, not_installed_error, raise_for_remote
 
 from rcc.slurm.formats import _parse_exit_code_field
 
@@ -23,6 +26,7 @@ from rcc.slurm.formats import _parse_exit_code_field
 # condition. GNU timeout(1) reserves 125 only for its own internal failure, so a
 # collision is practically nil.
 PREEMPTED_EXIT_CODE = 125
+DEFAULT_MAX_POLL_ERRORS = 12
 
 
 @dataclass(frozen=True)
@@ -126,6 +130,20 @@ class WaitResult:
     timed_out: bool = False
 
 
+def _is_job_gone_error(result: subprocess.CompletedProcess[str]) -> bool:
+    return "invalid job id" in (result.stderr or "").lower()
+
+
+def _raise_if_permanent_error(
+    profile: Profile, result: subprocess.CompletedProcess[str], what: str
+) -> None:
+    missing = not_installed_error(profile, result, what)
+    if missing is not None:
+        raise missing
+    if "Permission denied (" in (result.stderr or ""):
+        check_ssh_connection(profile, result)
+
+
 def wait_outcome(
     profile: Profile,
     job_id: str,
@@ -133,18 +151,43 @@ def wait_outcome(
     on: str | None = None,
     timeout: float | None = None,
     poll: float = 5.0,
+    max_errors: int = DEFAULT_MAX_POLL_ERRORS,
 ) -> WaitResult:
     """Block until ``job_id`` leaves the queue (or reaches state ``on``).
 
     A requeued job reappears as PENDING in squeue, so the poll naturally keeps
     waiting across preemptions; only the final sacct classification matters.
+    Transient ``squeue`` / ``sacct`` errors (such as ``slurmctld`` socket
+    timeouts) are retried up to ``max_errors`` consecutive times instead of
+    treating the job as gone.
     ``exit_code`` follows :func:`outcome_to_exit_code` once the job is gone, 0 if
     ``on`` was reached, 124 (``timed_out``) if ``timeout`` elapses first — the
     ``timeout(1)`` convention.
     """
     deadline = time.monotonic() + timeout if timeout is not None else None
+    consecutive_errors = 0
     while True:
         result = ssh.run_remote_capture(profile, squeue_state_argv(job_id))
+        if result.returncode != 0:
+            if _is_job_gone_error(result):
+                break
+            _raise_if_permanent_error(profile, result, "Slurm (squeue)")
+            consecutive_errors += 1
+            if deadline is not None and time.monotonic() >= deadline:
+                return WaitResult(exit_code=124, outcome=None, timed_out=True)
+            if consecutive_errors >= max_errors:
+                raise_for_remote(
+                    profile, result, "Slurm (squeue)", default="squeue exited non-zero"
+                )
+            if consecutive_errors == 1:
+                detail = (result.stderr or "").strip() or f"exit {result.returncode}"
+                print(
+                    f"squeue transient error for job {job_id} (retrying): {detail}",
+                    file=sys.stderr,
+                )
+            time.sleep(poll)
+            continue
+        consecutive_errors = 0
         live_states = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         if on is not None and any(s == on for s in live_states):
             return WaitResult(exit_code=0, outcome=None)
@@ -154,7 +197,24 @@ def wait_outcome(
             return WaitResult(exit_code=124, outcome=None, timed_out=True)
         time.sleep(poll)
     # Job has left the queue: classify the final state via sacct.
-    sacct = ssh.run_remote_capture(profile, sacct_outcome_argv(job_id))
+    sacct_errors = 0
+    while True:
+        sacct = ssh.run_remote_capture(profile, sacct_outcome_argv(job_id))
+        if sacct.returncode == 0:
+            break
+        _raise_if_permanent_error(profile, sacct, "Slurm (sacct)")
+        sacct_errors += 1
+        if deadline is not None and time.monotonic() >= deadline:
+            return WaitResult(exit_code=124, outcome=None, timed_out=True)
+        if sacct_errors >= max_errors:
+            raise_for_remote(profile, sacct, "Slurm (sacct)", default="sacct exited non-zero")
+        if sacct_errors == 1:
+            detail = (sacct.stderr or "").strip() or f"exit {sacct.returncode}"
+            print(
+                f"sacct transient error for job {job_id} (retrying): {detail}",
+                file=sys.stderr,
+            )
+        time.sleep(poll)
     outcome = parse_outcome(sacct.stdout)
     return WaitResult(exit_code=outcome_to_exit_code(outcome), outcome=outcome)
 
@@ -166,12 +226,15 @@ def wait(
     on: str | None = None,
     timeout: float | None = None,
     poll: float = 5.0,
+    max_errors: int = DEFAULT_MAX_POLL_ERRORS,
 ) -> int:
     """Exit-code view of :func:`wait_outcome`: 0 if the job COMPLETED, the job's
     recorded exit code (or 1) on failure, :data:`PREEMPTED_EXIT_CODE` if it was
     preempted without a requeue, 124 on timeout. Exits the wait early if ``on``
     is reached."""
-    return wait_outcome(profile, job_id, on=on, timeout=timeout, poll=poll).exit_code
+    return wait_outcome(
+        profile, job_id, on=on, timeout=timeout, poll=poll, max_errors=max_errors
+    ).exit_code
 
 
 def requeue_note(job_id: str, outcome: JobOutcome) -> str | None:

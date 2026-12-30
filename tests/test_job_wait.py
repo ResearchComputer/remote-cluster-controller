@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-
+import pytest
 from typer.testing import CliRunner
 
 from rcc import slurm
@@ -166,6 +166,105 @@ def test_slurm_wait_outcome_on_state_has_no_outcome(fake_remote):
     fake_remote.reply(stdout="RUNNING\n")
     result = slurm.wait_outcome(Profile(host="h", remote_dir="/r"), "123", on="RUNNING")
     assert result == slurm.WaitResult(0, None)
+
+
+def test_slurm_wait_retries_transient_squeue_socket_timeout(fake_remote, capsys):
+    p = Profile(host="h", remote_dir="/r")
+    fake_remote.replies(
+        subprocess.CompletedProcess(
+            [], 1, "", "slurm_load_jobs error: Socket timed out on send/recv operation\n"
+        ),
+        subprocess.CompletedProcess([], 0, "RUNNING\n", ""),
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, "COMPLETED|0:0\n", ""),
+    )
+    with patch("time.sleep"):
+        result = slurm.wait_outcome(p, "123")
+    assert result.exit_code == 0 and result.outcome is not None and result.outcome.ok
+    assert "transient error" in capsys.readouterr().err
+
+
+def test_slurm_wait_invalid_job_id_proceeds_to_sacct(fake_remote):
+    p = Profile(host="h", remote_dir="/r")
+    fake_remote.replies(
+        subprocess.CompletedProcess([], 1, "", "slurm_load_jobs error: Invalid job id specified\n"),
+        subprocess.CompletedProcess([], 0, "COMPLETED|0:0\n", ""),
+    )
+    with patch("time.sleep"):
+        result = slurm.wait_outcome(p, "123")
+    assert result.exit_code == 0 and result.outcome is not None and result.outcome.ok
+
+
+def test_slurm_wait_resets_transient_error_count_on_success(fake_remote):
+    p = Profile(host="h", remote_dir="/r")
+    err = subprocess.CompletedProcess(
+        [], 1, "", "slurm_load_jobs error: Socket timed out on send/recv operation\n"
+    )
+    fake_remote.replies(
+        err,
+        subprocess.CompletedProcess([], 0, "RUNNING\n", ""),
+        err,
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 0, "COMPLETED|0:0\n", ""),
+    )
+    with patch("time.sleep"):
+        result = slurm.wait_outcome(p, "123", max_errors=2)
+    assert result.exit_code == 0
+
+
+def test_slurm_wait_raises_after_max_consecutive_squeue_errors(fake_remote):
+    from rcc.errors import RemoteError
+
+    p = Profile(host="h", remote_dir="/r")
+    err = subprocess.CompletedProcess(
+        [], 1, "", "slurm_load_jobs error: Socket timed out on send/recv operation\n"
+    )
+    fake_remote.replies(err, err)
+    with patch("time.sleep"), pytest.raises(RemoteError, match="Socket timed out"):
+        slurm.wait_outcome(p, "123", max_errors=2)
+
+
+@pytest.mark.parametrize(
+    ("rc", "stderr", "expected_rc", "match"),
+    [
+        (127, "squeue: command not found\n", 127, "does not appear to be installed"),
+        (255, "h: Permission denied (publickey).\n", 255, "SSH authentication"),
+    ],
+)
+def test_slurm_wait_does_not_retry_permanent_squeue_errors(
+    fake_remote, rc: int, stderr: str, expected_rc: int, match: str
+):
+    from rcc.errors import RemoteError
+
+    p = Profile(host="h", remote_dir="/r")
+    fake_remote.reply(code=rc, stderr=stderr)
+    with patch("time.sleep") as sleep, pytest.raises(RemoteError, match=match) as exc:
+        slurm.wait_outcome(p, "123", max_errors=5)
+    assert exc.value.exit_code == expected_rc
+    sleep.assert_not_called()
+
+
+def test_slurm_wait_timeout_during_transient_squeue_errors(fake_remote):
+    p = Profile(host="h", remote_dir="/r")
+    fake_remote.reply(
+        code=1, stderr="slurm_load_jobs error: Socket timed out on send/recv operation\n"
+    )
+    with patch("time.sleep"), patch("time.monotonic", side_effect=[0.0, 100.0]):
+        result = slurm.wait_outcome(p, "123", timeout=5, poll=0)
+    assert result.exit_code == 124 and result.timed_out is True
+
+
+def test_slurm_wait_retries_transient_sacct_error(fake_remote, capsys):
+    p = Profile(host="h", remote_dir="/r")
+    fake_remote.replies(
+        subprocess.CompletedProcess([], 0, "", ""),
+        subprocess.CompletedProcess([], 1, "", "sacct: Socket timed out on send/recv operation\n"),
+        subprocess.CompletedProcess([], 0, "FAILED|4:0\n", ""),
+    )
+    with patch("time.sleep"):
+        result = slurm.wait_outcome(p, "123")
+    assert result.exit_code == 4 and result.outcome is not None and result.outcome.exit_code == 4
+    assert "sacct transient error" in capsys.readouterr().err
 
 
 def test_cli_job_wait_propagates_nonzero(rcc_project: Path, monkeypatch):
