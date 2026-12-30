@@ -112,7 +112,16 @@ def run(
         help="Pass --gpus to docker run, e.g. all.",
     ),
     gpus: str | None = typer.Option(
-        None, "--gpus", metavar="INDEX[,INDEX...]", help="Select and lock host GPUs by index."
+        None,
+        "--gpus",
+        metavar="INDEX[,INDEX...]|all",
+        help="Select and lock host GPUs by index or 'all' (excluding deny_gpus).",
+    ),
+    gpu_vendor: str = typer.Option(
+        "auto",
+        "--gpu-vendor",
+        metavar="auto|nvidia|amd",
+        help="GPU management tool to use (auto-detects nvidia-smi, amd-smi, rocm-smi).",
     ),
     wait_idle_gpus: bool = typer.Option(
         False, "--wait-idle-gpus", help="Wait until the selected GPUs are idle and unlocked."
@@ -128,6 +137,24 @@ def run(
         "--idle-memory-mib",
         min=0,
         help="Maximum memory in use per GPU for an idle check.",
+    ),
+    idle_max_load: float | None = typer.Option(
+        None,
+        "--idle-max-load",
+        min=0.0,
+        help="Maximum 1-minute CPU load average for --wait-idle-gpus.",
+    ),
+    idle_max_load_per_cpu: float | None = typer.Option(
+        None,
+        "--idle-max-load-per-cpu",
+        min=0.0,
+        help="Maximum 1-minute CPU load average per logical core for --wait-idle-gpus.",
+    ),
+    pause_file: str | None = typer.Option(
+        None,
+        "--pause-file",
+        metavar="PATH",
+        help="Treat host as busy while PATH exists during --wait-idle-gpus.",
     ),
     gpu_lock: str | None = typer.Option(
         None,
@@ -186,11 +213,15 @@ def run(
             docker_shm_size=docker_shm_size,
             docker_network=docker_network,
             gpus=gpus,
+            gpu_vendor=gpu_vendor,
             gpu_lock=gpu_lock,
             wait_idle_gpus=wait_idle_gpus,
             idle_checks=idle_checks,
             idle_interval=idle_interval,
             idle_memory_mib=idle_memory_mib,
+            idle_max_load=idle_max_load,
+            idle_max_load_per_cpu=idle_max_load_per_cpu,
+            pause_file=pause_file,
         ),
     )
     session = execute(plan)

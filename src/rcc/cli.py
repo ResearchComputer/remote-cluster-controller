@@ -17,6 +17,7 @@ from rcc.commands import job as job_cmd
 from rcc.commands import ledger as ledger_cmd
 from rcc.commands import logs as logs_cmd
 from rcc.commands import pilot as pilot_cmd
+from rcc.commands import probe as probe_cmd
 from rcc.commands import pull as pull_cmd
 from rcc.commands import push as push_cmd
 from rcc.commands import ps as ps_cmd
@@ -123,6 +124,7 @@ app.command(name="close")(_wrap(close_cmd.close))
 app.command(name="config")(_wrap(config_cmd.config))
 app.command(name="tunnel")(_wrap(tunnel_cmd.tunnel))
 app.command(name="gpus")(_wrap(gpus_cmd.gpus))
+app.command(name="probe")(_wrap(probe_cmd.probe))
 
 bg_app = typer.Typer(
     help="Detached (background) runs for non-SLURM hosts, backed by tmux: "

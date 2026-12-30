@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 from pathlib import Path
+from typing import Literal
 
 from rcc import ssh
 from rcc.config import DockerSpec, Profile
@@ -20,18 +21,24 @@ DEFAULT_LOCK = "/tmp/rcc-gpu{N}.lock"
 DEFAULT_IDLE_CHECKS = 3
 DEFAULT_IDLE_INTERVAL = 120.0
 DEFAULT_IDLE_MEMORY_MIB = 256
+VALID_VENDORS = ("auto", "nvidia", "amd")
+DOCKER_ALL_DEVICES_TOKEN = "@@RCC_GPU_DEVICES@@"
 
 
-def parse_indices(raw: str) -> list[int]:
+def parse_indices(raw: str) -> list[int] | Literal["all"]:
+    if raw.strip().lower() == "all":
+        return "all"
     if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", raw):
-        raise ValueError("--gpus expects comma-separated GPU indices, e.g. 0,1")
+        raise ValueError("--gpus expects comma-separated GPU indices, e.g. 0,1, or 'all'")
     indices = [int(part) for part in raw.split(",")]
     if len(set(indices)) != len(indices):
         raise ValueError("--gpus must list each GPU index once")
     return indices
 
 
-def docker_devices(indices: list[int]) -> str:
+def docker_devices(indices: list[int] | Literal["all"]) -> str:
+    if indices == "all":
+        return DOCKER_ALL_DEVICES_TOKEN
     devices = "device=" + ",".join(map(str, indices))
     # Docker parses this option as CSV, so the quotes must be in the argv token.
     return f'"{devices}"' if len(indices) > 1 else devices
@@ -51,11 +58,16 @@ def run_argv(
     docker: DockerSpec | None,
     tty: bool,
     session: str | None,
-    indices: list[int],
+    indices: list[int] | Literal["all"],
     lock: str,
     idle_checks: int,
     idle_interval: float,
     idle_memory_mib: int,
+    deny_gpus: tuple[int, ...] = (),
+    gpu_vendor: str = "auto",
+    idle_max_load: float | None = None,
+    idle_max_load_per_cpu: float | None = None,
+    pause_file: str | None = None,
 ) -> list[str]:
     if docker is not None:
         docker_argv = shlex.split(
@@ -76,15 +88,20 @@ def run_argv(
             "session": session,
             "indices": indices,
             "lock": lock,
+            "vendor": gpu_vendor,
+            "deny_gpus": list(deny_gpus),
             "idle_checks": idle_checks,
             "idle_interval": idle_interval,
             "idle_memory_mib": idle_memory_mib,
+            "idle_max_load": idle_max_load,
+            "idle_max_load_per_cpu": idle_max_load_per_cpu,
+            "pause_file": pause_file,
         },
     )
 
 
-def list_gpus(profile: Profile, lock: str) -> list[dict]:
-    argv = _remote_argv("list", {"lock": lock, "deny_gpus": profile.deny_gpus})
+def list_gpus(profile: Profile, lock: str, *, vendor: str = "auto") -> list[dict]:
+    argv = _remote_argv("list", {"lock": lock, "deny_gpus": profile.deny_gpus, "vendor": vendor})
     result = ssh.run_remote_capture(profile, argv, cwd="/")
     raise_for_remote(
         profile,
@@ -96,3 +113,37 @@ def list_gpus(profile: Profile, lock: str) -> list[dict]:
         return json.loads(result.stdout)
     except ValueError as exc:
         raise RemoteError(f"invalid GPU inventory received from {profile.host}") from exc
+
+
+def probe_host(
+    profile: Profile,
+    *,
+    lock: str,
+    vendor: str = "auto",
+    pause_file: str | None = None,
+    include_gpus: bool = True,
+    allow_no_gpu: bool = True,
+) -> dict:
+    """Collect host load average, optional pause-file status, and GPU inventory in one SSH call."""
+    argv = _remote_argv(
+        "probe",
+        {
+            "lock": lock,
+            "deny_gpus": profile.deny_gpus,
+            "vendor": vendor,
+            "pause_file": pause_file,
+            "include_gpus": include_gpus,
+            "allow_no_gpu": allow_no_gpu,
+        },
+    )
+    result = ssh.run_remote_capture(profile, argv, cwd="/")
+    raise_for_remote(
+        profile,
+        result,
+        "python3 (the rcc host probe)",
+        default=f"host probe failed on {profile.host}",
+    )
+    try:
+        return json.loads(result.stdout)
+    except ValueError as exc:
+        raise RemoteError(f"invalid probe payload received from {profile.host}") from exc
