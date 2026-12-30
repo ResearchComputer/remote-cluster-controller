@@ -68,6 +68,8 @@ def run_argv(
     idle_max_load: float | None = None,
     idle_max_load_per_cpu: float | None = None,
     pause_file: str | None = None,
+    fail_if_busy: bool = False,
+    pass_stdin: bool = False,
 ) -> list[str]:
     if docker is not None:
         docker_argv = shlex.split(
@@ -96,6 +98,8 @@ def run_argv(
             "idle_max_load": idle_max_load,
             "idle_max_load_per_cpu": idle_max_load_per_cpu,
             "pause_file": pause_file,
+            "fail_if_busy": fail_if_busy,
+            "pass_stdin": pass_stdin,
         },
     )
 

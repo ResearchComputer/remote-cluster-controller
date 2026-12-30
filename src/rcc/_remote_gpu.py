@@ -438,13 +438,19 @@ def _stop_container(container):
     )
 
 
-def _rewrite_docker_command(command, selected):
+EXIT_HOST_BUSY = 75
+
+
+def _rewrite_docker_command(command, selected, *, pass_stdin=False):
     vendor = selected[0].get("vendor", "nvidia") if selected else "nvidia"
     csv_indices = ",".join(str(row["index"]) for row in selected)
     rewritten = []
     idx = 0
+    has_i = False
     while idx < len(command):
         token = command[idx]
+        if token in {"-i", "--interactive", "-ai", "-it"}:
+            has_i = True
         if token == "--gpus" and idx + 1 < len(command):
             value = command[idx + 1]
             if vendor == "amd":
@@ -467,13 +473,23 @@ def _rewrite_docker_command(command, selected):
             continue
         rewritten.append(token)
         idx += 1
+    if pass_stdin and not has_i and len(rewritten) >= 2 and rewritten[:2] == ["docker", "create"]:
+        rewritten.insert(2, "-i")
     return rewritten
 
 
 def _run_docker(options, selected, interrupt, publish):
     # Shield create from a terminal hangup so we can always collect the ID of a created container.
-    command = _rewrite_docker_command(options["command"], selected)
-    created = subprocess.run(command, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    pass_stdin = bool(options.get("pass_stdin", False))
+    command = _rewrite_docker_command(options["command"], selected, pass_stdin=pass_stdin)
+    stdin_mode = subprocess.DEVNULL if pass_stdin else None
+    created = subprocess.run(
+        command,
+        stdin=stdin_mode,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
     if created.returncode:
         return created.returncode
     container = created.stdout.strip()
@@ -485,7 +501,7 @@ def _run_docker(options, selected, interrupt, publish):
 
     try:
         publish(container=container)
-        attach = "-ai" if options["tty"] else "-a"
+        attach = "-ai" if (options["tty"] or pass_stdin) else "-a"
         with subprocess.Popen(
             ["docker", "start", attach, container], start_new_session=True
         ) as process:
@@ -497,8 +513,9 @@ def _run_docker(options, selected, interrupt, publish):
 
 
 def _run_host(options, selected, fds, interrupt):
-    vendor = selected[0].get("vendor", "nvidia") if selected else "nvidia"
-    if vendor == "amd":
+    if not selected:
+        env = dict(os.environ)
+    elif selected[0].get("vendor", "nvidia") == "amd":
         visible = ",".join(str(row["index"]) for row in selected)
         env = dict(os.environ, ROCR_VISIBLE_DEVICES=visible, HIP_VISIBLE_DEVICES=visible)
     else:
@@ -513,6 +530,7 @@ def _run(options):
         signal.signal(signum, interrupt)
     vendor = options.get("vendor", "auto")
     deny_gpus = tuple(options.get("deny_gpus") or ())
+    fail_if_busy = bool(options.get("fail_if_busy", False))
     requested = options["indices"]
     if requested == "all":
         selected_snapshot = _selected_snapshot("all", vendor=vendor, deny_gpus=deny_gpus)
@@ -520,7 +538,29 @@ def _run(options):
     else:
         indices = list(requested)
     # A lock template without {N} yields one path for every index: the whole host.
-    paths = sorted({_path(options["lock"], index) for index in indices})
+    if indices:
+        paths = sorted({_path(options["lock"], index) for index in indices})
+    else:
+        paths = [_path(options["lock"], 0)]
+    if fail_if_busy:
+        with _claim(paths) as fds:
+            if fds is None:
+                print("target lock is already held", file=sys.stderr)
+                return EXIT_HOST_BUSY
+            selected = (
+                _selected_snapshot(indices, vendor=vendor, deny_gpus=deny_gpus) if indices else []
+            )
+            if indices and not _is_idle(selected, options["idle_memory_mib"]):
+                print("one or more selected GPUs are busy", file=sys.stderr)
+                return EXIT_HOST_BUSY
+            if not _host_idle(options):
+                print("host is busy (CPU load or pause file)", file=sys.stderr)
+                return EXIT_HOST_BUSY
+            owner_options = dict(options, indices=indices)
+            with _ownership(paths, owner_options) as publish:
+                if options["image"]:
+                    return _run_docker(options, selected, interrupt, publish)
+                return _run_host(options, selected, fds, interrupt)
     checks = options["idle_checks"]
     consecutive = 0
     while interrupt.signum is None:
@@ -530,8 +570,12 @@ def _run(options):
                     raise ValueError("one or more selected GPUs are already locked")
                 consecutive = 0
             else:
-                selected = _selected_snapshot(indices, vendor=vendor, deny_gpus=deny_gpus)
-                gpu_idle = not checks or _is_idle(selected, options["idle_memory_mib"])
+                selected = (
+                    _selected_snapshot(indices, vendor=vendor, deny_gpus=deny_gpus)
+                    if indices
+                    else []
+                )
+                gpu_idle = not checks or not indices or _is_idle(selected, options["idle_memory_mib"])
                 host_idle = not checks or _host_idle(options)
                 if gpu_idle and host_idle:
                     consecutive += 1
