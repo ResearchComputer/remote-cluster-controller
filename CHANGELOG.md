@@ -29,6 +29,13 @@ larger pieces are in the README (→ Design).
 - `rcc gpus` now refuses on Slurm profiles (`queue_backend = "slurm"`) because it only inspects
   the SSH login host rather than compute allocations; pass `--login-node` to inspect the login
   host anyway (issue #19).
+- **`rcc ci` Docker enforcement (`[controller].require_docker = true` / `--require-docker`)**:
+  rejects bare-host execution, `docker = false`, and `docker.container` targets during
+  `validate` and before `run` polls GitHub. Adds target-level Docker options (`docker_workdir`,
+  `docker_mounts`, `docker_env`, `docker_shm_size`, `docker_network`, `docker_args`,
+  `docker_user`, `docker_allow_root`, `docker_runner_cache_dir`), disables implicit host `/`
+  bind-mounts in CI containers, and mounts `docker_runner_cache_dir` at
+  `/opt/rcc-ci/actions-runner`.
 
 ### Fixed
 

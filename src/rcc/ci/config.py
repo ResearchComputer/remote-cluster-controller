@@ -12,11 +12,13 @@ from typing import Any
 from rcc import gpu
 from rcc.ci.models import QueuedJob
 from rcc.config import validate_gpu_lock
-from rcc.errors import ConfigError
+from rcc.errors import ConfigError, UsageError
+from rcc.runplan import parse_docker_mount_flag, validate_managed_docker_args
 
 BUILTIN_LABELS = frozenset({"self-hosted", "linux", "x64", "arm64"})
 VALID_ARCHS = frozenset({"x64", "arm64"})
 VALID_GPU_VENDORS = frozenset({"auto", "nvidia", "amd", "none"})
+CONTAINER_RUNNER_CACHE_DIR = "/opt/rcc-ci/actions-runner"
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class ControllerConfig:
     poll_interval_sec: float = 15.0
     runner_version: str = "2.323.0"
     max_concurrent_probes: int = 4
+    require_docker: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,9 +72,33 @@ class TargetConfig:
     work_dir_base: str = "/tmp/rcc-ci-work"
     auto_install_runner: bool = True
     job_timeout_sec: int = 7200
-    docker: bool = False
+    docker: bool | None = None
     docker_image: str | None = None
+    docker_workdir: str | None = None
+    docker_mounts: tuple[str, ...] = ()
+    docker_env: dict[str, str] = field(default_factory=dict)
+    docker_shm_size: str | None = None
+    docker_network: str | None = None
+    docker_args: tuple[str, ...] = ()
+    docker_user: str | None = None
+    docker_allow_root: bool = True
+    docker_runner_cache_dir: str | None = None
     idle: IdlePolicy = field(default_factory=IdlePolicy)
+
+    def uses_docker(self, *, require_docker: bool = False) -> bool:
+        return bool(
+            require_docker
+            or self.docker is True
+            or self.docker_image
+            or self.docker_workdir
+            or self.docker_mounts
+            or self.docker_env
+            or self.docker_shm_size
+            or self.docker_network
+            or self.docker_args
+            or self.docker_user
+            or self.docker_runner_cache_dir
+        )
 
     @property
     def effective_gpu_lock(self) -> str:
@@ -162,7 +189,7 @@ def parse_config(raw: dict[str, Any], *, source: str = "<config>") -> AppConfig:
         raise ConfigError(f"{source}: root must be a TOML table")
     controller = _parse_controller(raw.get("controller"), source)
     github = _parse_github(raw.get("github"), source)
-    targets = _parse_targets(raw.get("targets"), source)
+    targets = _parse_targets(raw.get("targets"), source, require_docker=controller.require_docker)
     return AppConfig(controller=controller, github=github, targets=targets)
 
 
@@ -232,6 +259,21 @@ def _dedup_labels(labels: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def _parse_docker_env(raw: Any, where: str) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be a table")
+    env: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key:
+            raise ConfigError(f"{where}: env key {key!r} must be a non-empty string")
+        if isinstance(value, bool) or isinstance(value, (list, dict)):
+            raise ConfigError(f"{where}: env entry {key!r} must be a string or number")
+        env[key] = value if isinstance(value, str) else str(value)
+    return env
+
+
 def _parse_controller(raw: Any, source: str) -> ControllerConfig:
     if raw is None:
         return ControllerConfig()
@@ -239,7 +281,9 @@ def _parse_controller(raw: Any, source: str) -> ControllerConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} must be a table")
     _check_unknown_keys(
-        raw, {"poll_interval_sec", "runner_version", "max_concurrent_probes"}, where
+        raw,
+        {"poll_interval_sec", "runner_version", "max_concurrent_probes", "require_docker"},
+        where,
     )
     return ControllerConfig(
         poll_interval_sec=(
@@ -256,6 +300,11 @@ def _parse_controller(raw: Any, source: str) -> ControllerConfig:
             _positive_int(raw["max_concurrent_probes"], f"{where}.max_concurrent_probes")
             if "max_concurrent_probes" in raw
             else 4
+        ),
+        require_docker=(
+            _bool(raw["require_docker"], f"{where}.require_docker")
+            if "require_docker" in raw
+            else False
         ),
     )
 
@@ -373,10 +422,24 @@ def _parse_idle(raw: Any, where: str) -> IdlePolicy:
     )
 
 
-def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
+def _parse_targets(
+    raw: Any, source: str, *, require_docker: bool = False
+) -> dict[str, TargetConfig]:
     where = f"{source}: [targets]"
     if not isinstance(raw, dict) or not raw:
         raise ConfigError(f"{where} must define at least one target")
+    docker_opt_keys = {
+        "docker_image",
+        "docker_workdir",
+        "docker_mounts",
+        "docker_env",
+        "docker_shm_size",
+        "docker_network",
+        "docker_args",
+        "docker_user",
+        "docker_allow_root",
+        "docker_runner_cache_dir",
+    }
     allowed_keys = {
         "rcc_profile",
         "rcc_profiles",
@@ -398,8 +461,8 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
         "auto_install_runner",
         "job_timeout_sec",
         "docker",
-        "docker_image",
         "idle",
+        *docker_opt_keys,
     }
     targets: dict[str, TargetConfig] = {}
     for name, body in raw.items():
@@ -467,6 +530,47 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
         ):
             raise ConfigError(f"{t_where}.deny_gpus must be an array of non-negative integers")
         labels = _str_list(body.get("labels", []), f"{t_where}.labels")
+        docker = _bool(body["docker"], f"{t_where}.docker") if "docker" in body else None
+        has_docker_opts = any(k in body for k in docker_opt_keys)
+        if docker is False and require_docker:
+            raise ConfigError(
+                f"{t_where}: docker = false is forbidden when [controller].require_docker = true"
+            )
+        if docker is False and has_docker_opts:
+            raise ConfigError(f"{t_where}: docker = false cannot be combined with docker_* options")
+        docker_mounts = (
+            _str_list(body["docker_mounts"], f"{t_where}.docker_mounts")
+            if "docker_mounts" in body
+            else ()
+        )
+        for mount in docker_mounts:
+            try:
+                parse_docker_mount_flag(mount)
+            except UsageError as exc:
+                raise ConfigError(f"{t_where}.docker_mounts: {exc}") from exc
+        docker_env = _parse_docker_env(body.get("docker_env"), f"{t_where}.docker_env")
+        docker_args = (
+            _str_list(body["docker_args"], f"{t_where}.docker_args")
+            if "docker_args" in body
+            else ()
+        )
+        if docker_args:
+            try:
+                validate_managed_docker_args(list(docker_args))
+            except UsageError as exc:
+                raise ConfigError(f"{t_where}.docker_args: {exc}") from exc
+        docker_runner_cache_dir = (
+            _nonempty_str(body["docker_runner_cache_dir"], f"{t_where}.docker_runner_cache_dir")
+            if "docker_runner_cache_dir" in body
+            else None
+        )
+        if docker_runner_cache_dir is not None and (
+            not docker_runner_cache_dir.startswith("/") or "\x00" in docker_runner_cache_dir
+        ):
+            raise ConfigError(
+                f"{t_where}.docker_runner_cache_dir must be an absolute host path "
+                f"(got {docker_runner_cache_dir!r})"
+            )
         shared: dict[str, Any] = {
             "remote_dir": remote_dir,
             "arch": arch,
@@ -514,12 +618,41 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
                 if "job_timeout_sec" in body
                 else 7200
             ),
-            "docker": _bool(body["docker"], f"{t_where}.docker") if "docker" in body else False,
+            "docker": docker,
             "docker_image": (
                 _nonempty_str(body["docker_image"], f"{t_where}.docker_image")
                 if "docker_image" in body
                 else None
             ),
+            "docker_workdir": (
+                _nonempty_str(body["docker_workdir"], f"{t_where}.docker_workdir")
+                if "docker_workdir" in body
+                else None
+            ),
+            "docker_mounts": docker_mounts,
+            "docker_env": docker_env,
+            "docker_shm_size": (
+                _nonempty_str(body["docker_shm_size"], f"{t_where}.docker_shm_size")
+                if "docker_shm_size" in body
+                else None
+            ),
+            "docker_network": (
+                _nonempty_str(body["docker_network"], f"{t_where}.docker_network")
+                if "docker_network" in body
+                else None
+            ),
+            "docker_args": docker_args,
+            "docker_user": (
+                _nonempty_str(body["docker_user"], f"{t_where}.docker_user")
+                if "docker_user" in body
+                else None
+            ),
+            "docker_allow_root": (
+                _bool(body["docker_allow_root"], f"{t_where}.docker_allow_root")
+                if "docker_allow_root" in body
+                else True
+            ),
+            "docker_runner_cache_dir": docker_runner_cache_dir,
             "idle": _parse_idle(body.get("idle"), f"{t_where}.idle"),
         }
 
@@ -527,7 +660,7 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
         if members is None:
             if name in targets:
                 raise ConfigError(f"{t_where}: duplicate target name {name!r}")
-            targets[name] = TargetConfig(
+            target = TargetConfig(
                 name=name,
                 pool=None,
                 rcc_profile=rcc_profile,
@@ -535,6 +668,16 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
                 labels=labels,
                 **shared,
             )
+            if (
+                target.uses_docker(require_docker=require_docker)
+                and target.docker_image is None
+                and target.rcc_profile is None
+            ):
+                raise ConfigError(
+                    f"{t_where}: Docker mode requires 'docker_image' "
+                    "(or an 'rcc_profile' with [docker].image)"
+                )
+            targets[name] = target
             continue
 
         seen_members: set[str] = set()
@@ -546,7 +689,7 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
             seen_members.add(member)
             member_labels = _dedup_labels((*labels, name, member))
             if hosts_list is not None:
-                targets[member] = TargetConfig(
+                target = TargetConfig(
                     name=member,
                     pool=name,
                     rcc_profile=rcc_profile,
@@ -555,7 +698,7 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
                     **shared,
                 )
             else:
-                targets[member] = TargetConfig(
+                target = TargetConfig(
                     name=member,
                     pool=name,
                     rcc_profile=member,
@@ -563,4 +706,14 @@ def _parse_targets(raw: Any, source: str) -> dict[str, TargetConfig]:
                     labels=member_labels,
                     **shared,
                 )
+            if (
+                target.uses_docker(require_docker=require_docker)
+                and target.docker_image is None
+                and target.rcc_profile is None
+            ):
+                raise ConfigError(
+                    f"{t_where}: Docker mode requires 'docker_image' "
+                    "(or an 'rcc_profile' with [docker].image)"
+                )
+            targets[member] = target
     return targets

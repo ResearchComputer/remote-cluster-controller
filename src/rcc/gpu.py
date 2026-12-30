@@ -70,11 +70,18 @@ def run_argv(
     pause_file: str | None = None,
     fail_if_busy: bool = False,
     pass_stdin: bool = False,
+    mount_remote_dir: bool = True,
 ) -> list[str]:
     if docker is not None:
         docker_argv = shlex.split(
             build_docker_invocation(
-                profile.remote_dir, work_dir, docker, argv, script=script, tty=tty
+                profile.remote_dir,
+                work_dir,
+                docker,
+                argv,
+                script=script,
+                tty=tty,
+                mount_remote_dir=mount_remote_dir,
             )
         )
         # Separate create from start so the supervisor has the container ID before work begins.
