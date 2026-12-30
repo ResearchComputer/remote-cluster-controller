@@ -61,12 +61,8 @@ def status_path(profile: Profile, name: str) -> str:
 
 
 def resolve_cwd(remote_dir: str, cwd: str | None) -> str:
-    """Resolve a working directory: absolute wins; relative is joined to remote_dir."""
-    if not cwd:
-        return remote_dir
-    if cwd.startswith("/"):
-        return cwd
-    return f"{remote_dir.rstrip('/')}/{cwd}"
+    """Resolve a working directory: absolute or '~' wins; relative is joined to remote_dir."""
+    return ssh.resolve_work_dir(remote_dir, cwd)
 
 
 def _export(env: dict[str, str] | None) -> str:

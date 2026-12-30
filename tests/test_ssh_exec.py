@@ -280,3 +280,35 @@ def test_a_leading_tilde_is_left_for_the_remote_shell_to_expand():
     # ~user is not ours to expand; the remote shell can still handle it.
     assert quote_remote_dir("~other/x") == "'~other/x'"
     assert 'cd -- "$HOME"/scratch' in build_remote_command("~/scratch", ["ls"])
+
+
+def test_run_remote_resolves_relative_cwd_against_remote_dir(fake_run):
+    from rcc import bg
+    from rcc.ssh import resolve_work_dir
+
+    fake_run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
+    run_remote(make_profile(remote_dir="/p/scratch/stacks/abc123456"), ["make"], cwd="src")
+    joined = fake_run.call_args.args[0][-1]
+    assert "cd -- /p/scratch/stacks/abc123456/src" in joined
+    assert resolve_work_dir("/r", "~/sub") == "~/sub"
+    assert bg.resolve_cwd("/r", "~/sub") == "~/sub"
+
+
+def test_ensure_remote_path_handles_tilde_relative_and_absolute(fake_run):
+    from rcc.ssh import ensure_remote_path
+
+    fake_run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
+    ensure_remote_path(make_profile(), "~/stacks/abc/src")
+    tilde_cmd = fake_run.call_args.args[0][-1]
+    assert 'mkdir -p -- "$HOME"/stacks/abc/src' in tilde_cmd
+    assert "cd -- /;" in tilde_cmd
+
+    ensure_remote_path(make_profile(), "stacks/abc/src")
+    rel_cmd = fake_run.call_args.args[0][-1]
+    assert 'cd -- "$HOME";' in rel_cmd
+    assert "mkdir -p -- stacks/abc/src" in rel_cmd
+
+    ensure_remote_path(make_profile(), "/abs/path")
+    abs_cmd = fake_run.call_args.args[0][-1]
+    assert "cd -- /;" in abs_cmd
+    assert "mkdir -p -- /abs/path" in abs_cmd

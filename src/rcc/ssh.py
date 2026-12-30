@@ -122,6 +122,15 @@ def _export_prefix(env: dict[str, str] | None) -> str:
     return "".join(f"export {k}={shlex.quote(v)}; " for k, v in env.items())
 
 
+def resolve_work_dir(remote_dir: str, cwd: str | None) -> str:
+    """Resolve a remote working directory: absolute or '~' wins; relative joins to remote_dir."""
+    if not cwd:
+        return remote_dir
+    if cwd.startswith("/") or cwd == "~" or cwd.startswith("~/"):
+        return cwd
+    return f"{remote_dir.rstrip('/')}/{cwd}"
+
+
 def quote_remote_dir(path: str) -> str:
     """Quote a remote path for the remote shell, expanding a leading ``~``.
 
@@ -182,7 +191,7 @@ def build_remote_docker_command(
     tty: bool = False,
 ) -> str:
     """Build a remote shell command that executes the user command through Docker."""
-    work_dir = cwd or remote_dir
+    work_dir = resolve_work_dir(remote_dir, cwd)
     quoted_dir = quote_remote_dir(work_dir)
     message = shlex.quote(f"error: remote directory does not exist: {work_dir}")
     command = build_docker_invocation(remote_dir, work_dir, docker, argv, script=script, tty=tty)
@@ -331,7 +340,7 @@ def _remote_command(
     docker: DockerSpec | None = None,
     tty: bool = False,
 ) -> str:
-    work_dir = cwd or remote_dir
+    work_dir = resolve_work_dir(remote_dir, cwd)
     if docker is not None:
         return build_remote_docker_command(
             remote_dir, docker, argv, script=script, env=env, cwd=cwd, tty=tty
@@ -507,7 +516,14 @@ def ensure_remote_path(profile: Profile, remote_path: str) -> None:
         log.warning("ssh not on PATH; using paramiko fallback")
         _paramiko_ensure_remote_dir(profile, path=remote_path)
         return
-    code = run_remote(profile, ["mkdir", "-p", "--", remote_path], cwd="/")
+    if remote_path == "~" or remote_path.startswith("~/"):
+        code = run_remote(
+            profile, [], script=f"mkdir -p -- {quote_remote_dir(remote_path)}", cwd="/"
+        )
+    elif not remote_path.startswith("/"):
+        code = run_remote(profile, ["mkdir", "-p", "--", remote_path], cwd="~")
+    else:
+        code = run_remote(profile, ["mkdir", "-p", "--", remote_path], cwd="/")
     if code != 0:
         raise RemoteError(f"failed to create remote dir {remote_path}", exit_code=code)
 

@@ -26,6 +26,17 @@ larger pieces are in the README (→ Design).
   requeued or a successor is queued, it keeps waiting.
 - A pilot also exits when its queued tasks need more good nodes or GPUs per node than it has, not
   only when they no longer fit the walltime.
+- `rcc gpus` now refuses on Slurm profiles (`queue_backend = "slurm"`) because it only inspects
+  the SSH login host rather than compute allocations; pass `--login-node` to inspect the login
+  host anyway (issue #19).
+
+### Fixed
+
+- `rcc job wait` retries transient `squeue` / `sacct` errors (such as `slurmctld` socket timeouts)
+  instead of treating the job as finished, while still proceeding to `sacct` on `Invalid job id`
+  and failing immediately on permanent errors (exit 127 or SSH auth failures) (issue #19).
+- Relative `--cwd` values and tilde/relative `--remote-dir` paths now resolve consistently across
+  `run`, `push`/`pull`, `ensure_remote_path`, and GPU-managed runs (issue #19).
 
 ## [0.4.0] — unreleased
 

@@ -7,6 +7,7 @@ import typer
 from rcc import gpu
 from rcc.config import validate_gpu_lock
 from rcc.context import HostOpt, ProfileOpt, RemoteDirOpt, resolve_profile_cli
+from rcc.errors import UsageError
 
 
 def gpus(
@@ -24,6 +25,12 @@ def gpus(
         help="GPU management tool to use (auto-detects nvidia-smi, amd-smi, rocm-smi).",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit GPU state and ownership as JSON."),
+    login_node: bool = typer.Option(
+        False,
+        "--login-node",
+        help="On a Slurm profile (queue_backend = 'slurm'), explicitly inspect the SSH login "
+        "host's GPUs instead of refusing.",
+    ),
     profile: ProfileOpt = None,
     host: HostOpt = None,
     remote_dir: RemoteDirOpt = None,
@@ -32,12 +39,25 @@ def gpus(
     if vendor not in gpu.VALID_VENDORS:
         raise typer.BadParameter(f"--vendor must be one of {', '.join(gpu.VALID_VENDORS)}")
     resolved = resolve_profile_cli(profile, host, remote_dir, require_remote_dir=False)
+    if resolved.queue_backend == "slurm" and not login_node:
+        raise UsageError(
+            f"profile targets a Slurm cluster (queue_backend = 'slurm'): 'rcc gpus' only "
+            f"inspects the SSH login host ({resolved.host}), whereas compute GPUs are only "
+            "visible inside a Slurm allocation. Use 'rcc job partitions' or 'rcc ps' for "
+            "cluster state, or pass --login-node to inspect the login host anyway."
+        )
     lock = gpu_lock if gpu_lock is not None else resolved.gpu_lock or gpu.DEFAULT_LOCK
     try:
         validate_gpu_lock(lock)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     rows = gpu.list_gpus(resolved, lock, vendor=vendor)
+    if resolved.queue_backend == "slurm" and login_node:
+        typer.echo(
+            f"note: showing login host {resolved.host} only (queue_backend = 'slurm'); "
+            "compute GPUs are only visible inside a Slurm allocation.",
+            err=True,
+        )
     if json_output:
         typer.echo(json.dumps(rows, indent=2))
         return
