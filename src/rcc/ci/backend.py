@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
 from rcc import gpu, ssh
-from rcc.ci.config import TargetConfig
+from rcc.ci.config import CONTAINER_RUNNER_CACHE_DIR, AppConfig, TargetConfig
 from rcc.ci.models import GpuState, HostLoad, HostSnapshot
-from rcc.config import DockerSpec, Profile, resolve_profile
+from rcc.config import DockerMount, DockerSpec, Profile, resolve_profile
+from rcc.errors import ConfigError, UsageError
+from rcc.runplan import parse_docker_mount_flag, validate_managed_docker_args
 
 
 @dataclass(frozen=True)
@@ -24,8 +27,9 @@ class RccCommandResult:
 class RccBackend:
     """Runs single-round-trip host probes and ephemeral locked commands via ``rcc`` internals."""
 
-    def __init__(self, start_dir: Path | None = None) -> None:
+    def __init__(self, start_dir: Path | None = None, *, require_docker: bool = False) -> None:
         self.start_dir = start_dir or Path.cwd()
+        self.require_docker = require_docker
 
     def resolve_target_profile(self, target: TargetConfig) -> Profile:
         if target.rcc_profile:
@@ -97,6 +101,94 @@ class RccBackend:
         except Exception as exc:
             return HostSnapshot(target=target.name, reachable=False, error=str(exc))
 
+    def resolve_target_docker(
+        self,
+        target: TargetConfig,
+        *,
+        profile: Profile | None = None,
+        require_docker: bool = False,
+    ) -> DockerSpec | None:
+        enforce = require_docker or self.require_docker
+        if enforce and target.docker is False:
+            raise ConfigError(
+                f"target {target.name!r}: docker = false is forbidden when require_docker is enabled"
+            )
+        if not target.uses_docker(require_docker=enforce):
+            return None
+        resolved = profile if profile is not None else self.resolve_target_profile(target)
+        base = resolved.docker or DockerSpec()
+        image = target.docker_image if target.docker_image is not None else base.image
+        container = None if target.docker_image is not None else base.container
+        if container:
+            raise ConfigError(
+                f"target {target.name!r}: CI Docker mode requires a Docker image, "
+                f"not an existing container ({container!r})"
+            )
+        if not image:
+            raise ConfigError(
+                f"target {target.name!r}: Docker mode requires docker_image "
+                "(or [docker].image in rcc_profile)"
+            )
+        workdir = target.docker_workdir or base.workdir
+        mounts = [*base.mounts, *(parse_docker_mount_flag(m) for m in target.docker_mounts)]
+        if target.docker_runner_cache_dir:
+            mounts.append(
+                DockerMount(
+                    source=target.docker_runner_cache_dir,
+                    target=CONTAINER_RUNNER_CACHE_DIR,
+                    mode="rw",
+                )
+            )
+        env = {**resolved.env, **base.env, **target.docker_env}
+        args = [*base.args, *target.docker_args]
+        if target.docker_user:
+            if not any(a in ("-u", "--user") or a.startswith("--user=") for a in args):
+                args.extend(["--user", target.docker_user])
+        elif target.docker_allow_root:
+            env.setdefault("RUNNER_ALLOW_RUNASROOT", "1")
+        try:
+            validate_managed_docker_args(args)
+        except UsageError as exc:
+            raise ConfigError(f"target {target.name!r}: {exc}") from exc
+        shm_size = target.docker_shm_size if target.docker_shm_size is not None else base.shm_size
+        network = target.docker_network if target.docker_network is not None else base.network
+        return DockerSpec(
+            image=image,
+            container=None,
+            workdir=workdir,
+            mounts=mounts,
+            env=env,
+            gpus=None,
+            shm_size=shm_size,
+            network=network,
+            args=args,
+            rm=True,
+        )
+
+    def validate_config(self, config: AppConfig, *, require_docker: bool = False) -> None:
+        enforce = require_docker or self.require_docker or config.controller.require_docker
+        for target in config.targets.values():
+            if enforce and target.docker is False:
+                raise ConfigError(
+                    f"target {target.name!r}: docker = false is forbidden when "
+                    "require_docker is enabled"
+                )
+            if not target.uses_docker(require_docker=enforce):
+                continue
+            if target.docker_image is not None and target.rcc_profile is None:
+                self.resolve_target_docker(target, require_docker=enforce)
+            elif target.docker_image is not None and target.rcc_profile is not None:
+                try:
+                    profile = self.resolve_target_profile(target)
+                except ConfigError:
+                    profile = Profile(
+                        host=target.host or target.rcc_profile,
+                        remote_dir=target.remote_dir or "/",
+                    )
+                self.resolve_target_docker(target, profile=profile, require_docker=enforce)
+            else:
+                self.resolve_target_docker(target, require_docker=enforce)
+
     def build_ephemeral_ssh_args(
         self,
         target: TargetConfig,
@@ -108,11 +200,12 @@ class RccBackend:
         pass_stdin: bool,
     ) -> list[str]:
         profile = self.resolve_target_profile(target)
-        docker_target: DockerSpec | None = None
-        if target.docker or target.docker_image:
-            base = profile.docker or DockerSpec()
+        docker_target = self.resolve_target_docker(
+            target, profile=profile, require_docker=self.require_docker
+        )
+        if docker_target is not None:
             devices = gpu.docker_devices(list(selected_gpus)) if selected_gpus else None
-            docker_target = dataclasses.replace(base, gpus=devices)
+            docker_target = dataclasses.replace(docker_target, gpus=devices)
         lock = (
             profile.gpu_lock
             or target.gpu_lock
@@ -138,9 +231,16 @@ class RccBackend:
             pause_file=target.idle.pause_file,
             fail_if_busy=True,
             pass_stdin=pass_stdin,
+            mount_remote_dir=False,
         )
         ssh._ensure_control_dir(profile)
-        remote_cmd = ssh.build_remote_command("/", remote_argv, env=profile.env or None)
+        if docker_target is not None and target.docker_runner_cache_dir:
+            mkdir_cmd = f"mkdir -p -- {shlex.quote(target.docker_runner_cache_dir)}; " + " ".join(
+                shlex.quote(a) for a in remote_argv
+            )
+            remote_cmd = ssh.build_remote_shell_command("/", mkdir_cmd, env=profile.env or None)
+        else:
+            remote_cmd = ssh.build_remote_command("/", remote_argv, env=profile.env or None)
         return [*ssh.build_ssh_args(profile, mode="run", tty=False), ssh._bash_lc_arg(remote_cmd)]
 
     async def run_ephemeral(

@@ -9,6 +9,7 @@ import uuid
 
 from rcc._remote_gpu import EXIT_HOST_BUSY
 from rcc.ci.backend import RccBackend
+from rcc.ci.config import CONTAINER_RUNNER_CACHE_DIR
 from rcc.ci.executors.base import ExecutionContext, Executor
 from rcc.ci.github import JobSource
 from rcc.ci.models import ExecutionResult, JitRunnerConfig
@@ -37,7 +38,10 @@ def build_remote_launcher_script(ctx: ExecutionContext, *, runner_name: str) -> 
     environment variables of ``ssh`` or ``python3 -c``).
     """
     target = ctx.target
-    runner_dir = _quote_path_expr(target.runner_dir)
+    effective_runner_dir = (
+        CONTAINER_RUNNER_CACHE_DIR if target.docker_runner_cache_dir else target.runner_dir
+    )
+    runner_dir = _quote_path_expr(effective_runner_dir)
     work_base = _quote_path_expr(target.work_dir_base)
     version = shlex.quote(ctx.runner_version)
     arch = shlex.quote(target.arch)

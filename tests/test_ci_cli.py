@@ -60,3 +60,48 @@ def test_ci_cli_validate_probe_check_and_run(tmp_path: Path, monkeypatch):
         summary = json.loads(run_res.stdout)
         assert summary["queued_jobs"] == 1
         assert summary["dispatched"] == {}
+
+
+def test_ci_cli_require_docker_flag_and_config(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "fake-token")
+
+    cfg_bare = tmp_path / "bare.toml"
+    cfg_bare.write_text(_SAMPLE)
+
+    # Without an .rcc/config.toml providing [docker].image, --require-docker fails fast (exit 2).
+    res_val = runner.invoke(app, ["ci", "validate", "-c", str(cfg_bare), "--require-docker"])
+    assert res_val.exit_code == 2
+    assert "not found" in res_val.output or "docker" in res_val.output.lower()
+
+    # `ci run --require-docker` fails before polling GitHub.
+    with patch("rcc.ci.github.GitHubActionsClient.list_queued_jobs") as list_jobs:
+        res_run = runner.invoke(
+            app, ["ci", "run", "-c", str(cfg_bare), "--require-docker", "--once", "--dry-run"]
+        )
+    assert res_run.exit_code == 2
+    list_jobs.assert_not_called()
+
+    # Config with [controller] require_docker = true and docker_image succeeds cleanly.
+    cfg_docker = tmp_path / "docker.toml"
+    cfg_docker.write_text(
+        "[controller]\nrequire_docker = true\n\n"
+        "[github]\nrepos = ['org/repo']\n\n"
+        "[targets.gpu]\nhosts = ['h1', 'h2']\ndocker_image = 'rocm/pytorch:latest'\n"
+    )
+    ok_val = runner.invoke(app, ["ci", "validate", "-c", str(cfg_docker)])
+    assert ok_val.exit_code == 0, ok_val.output
+    assert "require_docker: true" in ok_val.output
+
+    # Inheriting [docker].image from .rcc/config.toml also passes validate --require-docker.
+    (tmp_path / ".rcc").mkdir()
+    (tmp_path / ".rcc" / "config.toml").write_text(
+        'default = "sgs-amd-01"\n'
+        "[profiles.sgs-amd-01]\nhost = 'h1'\nremote_dir = '/r'\n"
+        "[profiles.sgs-amd-01.docker]\nimage = 'rocm/pytorch:latest'\n"
+        "[profiles.sgs-amd-02]\nhost = 'h2'\nremote_dir = '/r'\n"
+        "[profiles.sgs-amd-02.docker]\nimage = 'rocm/pytorch:latest'\n"
+    )
+    ok_prof = runner.invoke(app, ["ci", "validate", "-c", str(cfg_bare), "--require-docker"])
+    assert ok_prof.exit_code == 0, ok_prof.output
+    assert "require_docker: true" in ok_prof.output

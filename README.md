@@ -1216,6 +1216,7 @@ and dispatches one-shot ephemeral JIT runners once the configured idle gate
 [controller]
 poll_interval_sec = 15.0
 runner_version = "2.323.0"
+require_docker = true   # refuse bare-host execution; require a Docker image on every target
 
 [github]
 token_env = "GITHUB_TOKEN"
@@ -1228,6 +1229,17 @@ rcc_profiles = ["sgs-amd-01", "sgs-amd-02", "sgs-amd-03", "sgs-amd-04"]
 labels = ["rocm"]
 gpu_vendor = "amd"
 gpus = "all"
+docker_image = "rocm/pytorch:latest"
+# Optional target-level Docker settings (merged over rcc_profile [docker] when present):
+# docker_workdir = "/workspace"
+# docker_mounts = ["/data:/data:ro"]
+# docker_env = { HF_HOME = "/cache/hf" }
+# docker_shm_size = "16g"
+# docker_network = "host"
+# docker_args = ["--ipc=host"]
+# docker_user = "1000:1000"            # omit to run as image default user
+# docker_allow_root = true             # injects RUNNER_ALLOW_RUNASROOT=1 when docker_user is unset
+# docker_runner_cache_dir = "/var/cache/rcc-ci-runner"  # mounted at /opt/rcc-ci/actions-runner
 
 [targets.sgs-amd.idle]
 consecutive_checks = 3
@@ -1240,11 +1252,19 @@ pause_file = "/tmp/rcc-ci-pause"
 ```bash
 export GITHUB_TOKEN="ghp_..."
 rcc ci validate -c rcc-ci.toml
+rcc ci validate -c rcc-ci.toml --require-docker
 rcc ci probe -c rcc-ci.toml
 rcc ci check-github -c rcc-ci.toml
 rcc ci run -c rcc-ci.toml --once --dry-run
-rcc ci run -c rcc-ci.toml
+rcc ci run -c rcc-ci.toml --require-docker
 ```
+
+When `[controller].require_docker = true` (or `--require-docker` is passed to
+`validate`/`run`), every target must resolve to a Docker image (via
+`docker_image` or `[profiles.<name>.docker].image`), `docker = false` is
+rejected, and `docker.container` targets are refused. CI containers never
+implicitly bind-mount the host root `/` into `/workspace`; pass explicit
+`docker_mounts` or `docker_runner_cache_dir` instead.
 
 Workflows can target either the whole pool (`runs-on: [self-hosted, sgs-amd]`)
 or a single node (`runs-on: [self-hosted, sgs-amd-03]`). The encoded JIT config

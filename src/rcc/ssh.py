@@ -212,6 +212,7 @@ def build_docker_argv(
     *,
     script: str | None = None,
     tty: bool = False,
+    mount_remote_dir: bool = True,
 ) -> list[str]:
     """Build the Docker invocation as an argv list (no shell quoting).
 
@@ -220,7 +221,9 @@ def build_docker_argv(
     """
     command = _docker_user_command(argv, script)
     if docker.image:
-        return _docker_run_argv(remote_dir, work_dir, docker, command, tty=tty)
+        return _docker_run_argv(
+            remote_dir, work_dir, docker, command, tty=tty, mount_remote_dir=mount_remote_dir
+        )
     if docker.container:
         return _docker_exec_argv(docker, command, tty=tty)
     raise ConfigError("docker target requires image or container")
@@ -234,10 +237,19 @@ def build_docker_invocation(
     *,
     script: str | None = None,
     tty: bool = False,
+    mount_remote_dir: bool = True,
 ) -> str:
     """Build the Docker argv as a shell-safe string for execution on the remote host."""
     return _shell_join(
-        build_docker_argv(remote_dir, work_dir, docker, argv, script=script, tty=tty)
+        build_docker_argv(
+            remote_dir,
+            work_dir,
+            docker,
+            argv,
+            script=script,
+            tty=tty,
+            mount_remote_dir=mount_remote_dir,
+        )
     )
 
 
@@ -254,6 +266,7 @@ def _docker_run_argv(
     command: list[str],
     *,
     tty: bool,
+    mount_remote_dir: bool = True,
 ) -> list[str]:
     if docker.container:
         raise ConfigError("docker run target cannot also define docker.container")
@@ -271,7 +284,7 @@ def _docker_run_argv(
         argv.extend(["--shm-size", docker.shm_size])
     if docker.network:
         argv.extend(["--network", docker.network])
-    for mount in _docker_mounts(docker):
+    for mount in _docker_mounts(docker, mount_remote_dir=mount_remote_dir):
         argv.extend(["--mount", _mount_spec(mount, remote_dir=remote_dir, work_dir=work_dir)])
     if docker.workdir:
         argv.extend(["--workdir", docker.workdir])
@@ -310,9 +323,11 @@ def _docker_exec_argv(docker: DockerSpec, command: list[str], *, tty: bool) -> l
     return argv
 
 
-def _docker_mounts(docker: DockerSpec) -> list[DockerMount]:
+def _docker_mounts(docker: DockerSpec, *, mount_remote_dir: bool = True) -> list[DockerMount]:
     if docker.mounts:
         return list(docker.mounts)
+    if not mount_remote_dir:
+        return []
     return [DockerMount(source="{remote_dir}", target=docker.workdir, mode="rw")]
 
 

@@ -24,6 +24,13 @@ ConfigOpt = Annotated[
     Path,
     typer.Option("-c", "--config", help="Path to rcc ci TOML config."),
 ]
+RequireDockerOpt = Annotated[
+    bool,
+    typer.Option(
+        "--require-docker",
+        help="Require every CI target to execute jobs inside a Docker image.",
+    ),
+]
 _DEFAULT_CONFIG = Path("rcc-ci.toml")
 
 
@@ -31,12 +38,19 @@ def _load(config_path: Path) -> AppConfig:
     return load_config(config_path)
 
 
-def validate(config: ConfigOpt = _DEFAULT_CONFIG) -> None:
+def validate(
+    config: ConfigOpt = _DEFAULT_CONFIG,
+    require_docker: RequireDockerOpt = False,
+) -> None:
     """Validate an rcc ci TOML configuration file."""
     cfg = _load(config)
+    enforce_docker = cfg.controller.require_docker or require_docker
+    RccBackend(require_docker=enforce_docker).validate_config(cfg, require_docker=enforce_docker)
     typer.echo(f"Config OK: {config}")
     typer.echo(f"  repos:   {', '.join(cfg.github.repos)}")
     typer.echo(f"  targets: {', '.join(cfg.targets)}")
+    if enforce_docker:
+        typer.echo("  require_docker: true")
 
 
 def probe(
@@ -177,6 +191,7 @@ def run(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Poll and probe normally without launching runners."
     ),
+    require_docker: RequireDockerOpt = False,
     verbose: bool = typer.Option(False, "-v", "--verbose", help="Enable debug logging."),
 ) -> None:
     """Run the stateless CI reconciliation loop."""
@@ -185,7 +200,9 @@ def run(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     cfg = _load(config)
-    backend = RccBackend()
+    enforce_docker = cfg.controller.require_docker or require_docker
+    backend = RccBackend(require_docker=enforce_docker)
+    backend.validate_config(cfg, require_docker=enforce_docker)
 
     async def _run() -> None:
         gh = GitHubActionsClient(cfg.github)
